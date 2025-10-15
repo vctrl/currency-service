@@ -2,6 +2,11 @@ package main
 
 import (
 	"context"
+	"net/http"
+	"os/signal"
+	"syscall"
+	"time"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	currencyClient "github.com/vctrl/currency-service/currency/internal/clients/currency"
@@ -11,10 +16,6 @@ import (
 	"github.com/vctrl/currency-service/currency/internal/repository"
 	"github.com/vctrl/currency-service/currency/internal/service"
 	"github.com/vctrl/currency-service/pkg/currency"
-	"net/http"
-	"os/signal"
-	"syscall"
-	"time"
 
 	"flag"
 	"fmt"
@@ -77,6 +78,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("error loading config: %v", err)
 	}
+	cfg.API.BaseURL = fmt.Sprintf(cfg.API.BaseURL, "latest")
 
 	db, _, err := db.NewDatabaseConnection(cfg.Database)
 	if err != nil {
@@ -102,20 +104,33 @@ func main() {
 
 	// todo apply middleware
 
-	currencyServer := handler.NewCurrencyServer(svc,
+	currencyServer := handler.NewCurrencyServer(&svc,
 		logger,
 		requestCount,
 		requestDuration,
 		appUptime,
 		/*metrics*/)
 
+	grpcServer, err := NewGRPCServer(cfg, currencyServer)
+	if err != nil {
+		log.Fatalf("Error creating GRPC server: %s", err)
+	}
+
 	go func() {
-		if err := startGRPCServer(cfg, currencyServer); err != nil {
+		if err := grpcServer.Start(); err != nil {
 			log.Fatalf("Error starting GRPC server: %s", err)
 		}
 	}()
 
 	go func() {
+		http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+			_, err := fmt.Fprintf(w, "health is ok")
+			if err != nil {
+				log.Fatalf("Failed health check: %s", err)
+			} else {
+				log.Println("health check successful")
+			}
+		})
 		http.Handle("/metrics", promhttp.Handler())
 		log.Println("Prometheus metrics server running on :8081")
 		if err := http.ListenAndServe(":8081", nil); err != nil {
@@ -138,22 +153,39 @@ func main() {
 		}
 	}()
 
-	select {} // Блокируем main() чтобы горутины работали // todo graceful shutdown
+	// graceful shutdown
+	<-ctx.Done()
+	grpcServer.Stop()
+	log.Println("Graceful shutdown successful")
 }
 
-func startGRPCServer(cfg config.AppConfig, srv handler.CurrencyServer) error {
-	lis, err := net.Listen("tcp", ":"+cfg.Service.ServerPort)
+type GRPCServer struct {
+	server   *grpc.Server
+	listener net.Listener
+}
+
+func NewGRPCServer(cfg config.AppConfig, srv handler.CurrencyServer) (*GRPCServer, error) {
+	listener, err := net.Listen("tcp", ":"+cfg.Service.ServerPort)
 	if err != nil {
-		return fmt.Errorf("failed to listen: %w", err)
+		return nil, fmt.Errorf("failed to listen: %w", err)
 	}
 
-	s := grpc.NewServer()
-	currency.RegisterCurrencyServiceServer(s, srv)
+	server := grpc.NewServer()
+	currency.RegisterCurrencyServiceServer(server, srv)
 
-	log.Printf("gRPC server is listening on :%s", cfg.Service.ServerPort)
-	if err := s.Serve(lis); err != nil {
+	return &GRPCServer{server, listener}, nil
+}
+
+func (grpc *GRPCServer) Start() error {
+	log.Printf("gRPC server is listening on :%s", grpc.listener.Addr().String())
+	if err := grpc.server.Serve(grpc.listener); err != nil {
 		return fmt.Errorf("failed to serve: %w", err)
 	}
 
 	return nil
+}
+
+func (grpc *GRPCServer) Stop() {
+	log.Println("gRPC server is stopping")
+	grpc.server.GracefulStop()
 }
